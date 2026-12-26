@@ -55,6 +55,10 @@ check "الترحيل موصول في MainActivity" \
   grep -q "migrateLegacyIfNeeded(store.rawConfigJson())" android/app/src/main/java/com/oclock/liquidglass/MainActivity.kt
 check "التكرارات = 150000" \
   grep -q "DEFAULT_ITERATIONS = 150_000" android/app/src/main/java/com/oclock/liquidglass/PinVault.kt
+check "اختبار العقد الجديد موجود (never cleartext)" \
+  grep -q "never cleartext" scripts/app.test.mjs
+check "اختبار العقد القديم عُكس إلى غياب السطر النصّي" \
+  grep -q "!state.includes('put(" scripts/app.test.mjs
 
 echo
 if [ "$fail" -ne 0 ]; then

@@ -679,3 +679,51 @@ index 44f085a..aa83004 100644
          try {
              shell.addView(view,FrameLayout.LayoutParams(-1,-1)); view.openAnimated()
              shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2))
+diff --git a/scripts/app.test.mjs b/scripts/app.test.mjs
+index 003bf9f..8c24f56 100644
+--- a/scripts/app.test.mjs
++++ b/scripts/app.test.mjs
+@@ -210,7 +210,10 @@ test('pure native Kotlin Liquid Glass engine and UI parity stay intact', () => {
+   assert.ok(notifKt.includes('isPointInsideInteractiveDeck'));
+   assert.ok(notifKt.includes('rejectDownGesture'));
+   assert.ok(stateKt.includes('passcodeEnabled'));
+-  assert.ok(stateKt.includes('passcodePin'));
++  // v1.9.101: the code left the config JSON for a salted PBKDF2 digest in PinVault.
++  assert.ok(!stateKt.includes('var passcodePin'), 'cleartext passcodePin field must be gone');
++  assert.ok(!stateKt.includes('put("passcodePin"'), 'the config JSON must never store the code');
++  assert.ok(stateKt.includes('rawConfigJson()'), 'the one-shot migration reads the legacy key verbatim');
+   assert.ok(shadersKt.includes('createSoftBlurredBackdrop'));
+   assert.ok(shadersKt.includes('blurredShader'));
+   assert.ok(viewsKt.includes('useBlurredBackdrop'));
+@@ -1021,7 +1024,30 @@ test('PIN setup is not reset by a zero animation frame and opens only after the
+   assert.ok(change.includes('editorSheet.close(afterClose ='));
+   assert.ok(!change.includes('160L'));
+   const state = readFileSync(root+'AppState.kt','utf8');
+-  assert.ok(state.includes('put("passcodePin", cfg.passcodePin)'));
++  assert.ok(!state.includes('put("passcodePin", cfg.passcodePin)'));
++  assert.ok(state.includes('cfg.passcodeEnabled = j.optBoolean("passcodeEnabled", cfg.passcodeEnabled)'));
++});
++
++test('v1.9.101: the lock code is a salted PBKDF2 digest, never cleartext', () => {
++  const root = 'android/app/src/main/java/com/oclock/liquidglass/';
++  const vault = readFileSync(root + 'PinVault.kt', 'utf8');
++  for (const guard of ['PBKDF2WithHmacSHA256', 'SecureRandom', 'MessageDigest.isEqual',
++    'DEFAULT_ITERATIONS = 150_000', 'pin_salt', 'pin_hash', 'pin_iter', 'pin_len',
++    'migrateLegacyIfNeeded', 'setPinAsync', 'oclock_lock', 'Executors.newSingleThreadExecutor']) {
++    assert.ok(vault.includes(guard), guard);
++  }
++  const pin = readFileSync(root + 'PasscodeOverlayView.kt', 'utf8');
++  assert.ok(!pin.includes('getExpectedPin'), 'the view must not receive the code');
++  assert.ok(pin.includes('verifyPin(code)'));
++  assert.ok(pin.includes('PIN_VERIFY_WORKER'));
++  assert.ok(pin.includes('if (gen != verifyGen) return@post'));
++  const main = readFileSync(root + 'MainActivity.kt', 'utf8');
++  assert.ok(main.includes('PinVault(this)'));
++  assert.ok(main.includes('migrateLegacyIfNeeded(store.rawConfigJson())'));
++  assert.ok(!main.includes('cfg.passcodePin'));
++  const policy = readFileSync(root + 'PasscodeAttemptPolicy.kt', 'utf8');
++  assert.ok(policy.includes('MAX_ATTEMPTS = 4'));
++  assert.ok(policy.includes('COOLDOWN_MS = 30_000L'));
+ });
+ 
+ test('new releases produce permission-gated deduplicated OS notices and a safe app-only tap', () => {

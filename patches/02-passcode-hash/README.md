@@ -3,7 +3,9 @@
 > **المسار المختار:** A — رقعة Kotlin في المصدر + بناء CI.
 > **التكرارات:** 150,000 (كما اخترت).
 > **القاعدة:** مأخوذة من `oclock-liquid-glass-` عند الالتزام `542de8e` (فرع `main` وقت إنشاء الرقعة).
-> **الحالة:** الرقعة **لم تُصرَّف ولم تُشغَّل** في هذه البيئة (لا Android SDK ولا Kotlin/Gradle ولا `javac`) — بوابة التصريف الحقيقية هي تشغيلك للـCI. كل ما تحققتُ منه آليًا: أن الرقعة تُطبَّق بنظافة على نسخة نظيفة (`git apply --check` + `apply` فعلي)، وتوازن الأقواس، وعدم بقاء أي إشارة إلى الواجهة القديمة.
+> **الحالة:** الرقعة **لم تُصرَّف Kotlin فيها** (لا Android SDK ولا Gradle هنا)، لكن **طبقة Node/العقد** من الـCI شُغّلت محليًا:
+> `npm ci && npm test` ⇒ **110/110 اختبار ناجح** + `kotlin guard: ok`.
+> **دورة CI الأولى (#1095) فشلت** في `npm test` بسبب اختبار عقد يفرض وجود السطر النصّي القديم — أُصلح في هذه النسخة (v2)، التفاصيل في §2.1. كل ما تحققتُ منه آليًا: أن الرقعة تُطبَّق بنظافة على نسخة نظيفة (`git apply --check` + `apply` فعلي)، وتوازن الأقواس، وعدم بقاء أي إشارة إلى الواجهة القديمة.
 
 ---
 
@@ -22,7 +24,7 @@
 
 ---
 
-## 2) الملفات المتغيّرة (7 ملفات، ‎+462 / ‎−30)
+## 2) الملفات المتغيّرة (8 ملفات: ‎+490 / ‎−32)
 
 | الملف | النوع | التغيير |
 |---|---|---|
@@ -33,6 +35,7 @@
 | `android/app/src/test/java/com/oclock/liquidglass/PasscodeHashTest.kt` | **جديد** | 10 اختبارات JVM نقية (PBKDF2، الملح، المقارنة، شرعية الرمز، قرار الترحيل) |
 | `android/app/src/test/java/com/oclock/liquidglass/PinUnlockFlowTest.kt` | تعديل | تحديث بناء الـView (3 معاملات جديدة + `runVerification` مُضمَّن) |
 | `android/app/src/test/java/com/oclock/liquidglass/PasscodeOverlaySetupTest.kt` | تعديل | نفس السبب |
+| `scripts/app.test.mjs` | تعديل | اختبارات العقد التي كانت **تفرض وجود السطر النصّي** `put("passcodePin", …)` صارت تفرض **غيابه**، وأُضيف اختبار عقد جديد لضمان التجزئة والتحقّق خارج الخيط الرئيسي |
 
 ### الترحيل (مرة واحدة، عند أول تشغيل بعد الترقية)
 1. `MainActivity` يُنشئ `PinVault` ثم `migrateLegacyIfNeeded(store.rawConfigJson())`.
@@ -40,6 +43,30 @@
 3. يُعيد `true` ⇒ يُنادى `store.save(cfg)` فيُعاد كتابة JSON **بلا** `passcodePin` ⇒ يُمحى النص الصريح من القرص.
 4. عند التكرار التالي: `pin_ver=2` ⇒ لا شيء (Idempotent).
 5. `"000000"` أو رمز غير صالح ⇒ «لا رمز» (ومن ثمّ لا مطالبة، تمامًا كالسابق).
+
+### 2.1 دورة CI الأولى (#1095) — الفشل والإصلاح
+
+| البند | التفصيل |
+|---|---|
+| التشغيل | [run 51973299028](https://github.com/ujs3t/oclock-liquid-glass-/actions/runs/51973299028) (PR #114، run number 1095) |
+| الخطوة الفاشلة | **`npm ci && npm test`** — الخطوة الرابعة، **قبل** أي Gradle/Kotlin أو توقيع |
+| السبب الجذري | `scripts/app.test.mjs` اختبار «عقد مصدري» كان يؤكد حرفيًا: `assert.ok(state.includes('put("passcodePin", cfg.passcodePin)'))` (السطر 1024) — أي أنه **يفرض وجود الثغرة نفسها** التي أزلناها. وأيضًا السطر 213 كان يؤكد وجود `passcodePin` في `AppState.kt` |
+| طبيعة الخطأ | ليس خطأ تصريف Kotlin ولا خللًا في الرقعة — بل **حرس مصدري** يحمي الشيفرة القديمة |
+| الإصلاح | عُكس التأكيد إلى **غياب** السطر، وأُضيف اختبار عقد جديد `v1.9.101: the lock code is a salted PBKDF2 digest, never cleartext` يثبّت: PBKDF2/SecureRandom/isEqual/150k، غياب `getExpectedPin` من الـView، وجود `verifyPin(code)` و`PIN_VERIFY_WORKER` و`gen != verifyGen`، وربط `PinVault(this)` + `migrateLegacyIfNeeded(store.rawConfigJson())`، وبقاء `MAX_ATTEMPTS = 4` و`COOLDOWN_MS = 30_000L` |
+| التحقق المحلي بعد الإصلاح | `node scripts/kotlin-guard.mjs` ⇒ ok، و`node --test scripts/*.test.mjs` ⇒ **110/110 pass, 0 fail** (كان 108/1) |
+
+**إن كانت نسختك المحلية هي v1 (التي دُفعت في `09f2f32`)**، فلا تُعِد التطبيق من الصفر — طبّق رقعة الإصلاح الصغيرة فقط:
+
+```bash
+cd /tmp/oclock-pr
+curl -fL -o /tmp/fix-01.patch \
+  https://raw.githubusercontent.com/ujs3t/Launcher-Merge-/arena/b82131df-launcher-merge/patches/02-passcode-hash/fix-01-contract-tests.patch
+git apply --check /tmp/fix-01.patch && git apply /tmp/fix-01.patch
+git add -A && git commit -m "fix(tests): update the source-contract tests for the digested PIN"
+git push origin feat/passcode-hash
+```
+
+وللنسخ النظيفة استخدم `02-passcode-hash.patch` (v2، يشمل الإصلاح).
 
 ---
 
