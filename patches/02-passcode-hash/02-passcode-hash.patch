@@ -1,0 +1,681 @@
+diff --git a/android/app/src/main/java/com/oclock/liquidglass/AppState.kt b/android/app/src/main/java/com/oclock/liquidglass/AppState.kt
+index 2318578..bb6d5e5 100644
+--- a/android/app/src/main/java/com/oclock/liquidglass/AppState.kt
++++ b/android/app/src/main/java/com/oclock/liquidglass/AppState.kt
+@@ -119,8 +119,7 @@ data class LockConfig(
+     var music: Boolean = true,
+     var notifications: Boolean = true,
+     var dnd: Boolean = false,
+-    var passcodeEnabled: Boolean = true,
+-    var passcodePin: String = "000000"
++    var passcodeEnabled: Boolean = true
+ ) {
+     fun clamp() {
+         size = size.coerceIn(56f, 420f)
+@@ -140,9 +139,6 @@ data class LockConfig(
+         clockGlass = clockGlass.coerceIn(0, 100)
+         clockRefraction = clockRefraction.coerceIn(0, 150)
+         clockBevel = clockBevel.coerceIn(0, 220)
+-        if ((passcodePin.length != 4 && passcodePin.length != 6) || !passcodePin.all { it in '0'..'9' }) {
+-            passcodePin = "000000"
+-        }
+     }
+ 
+     fun snapshotForUndo() = UndoSnapshot(size, sx, sy)
+@@ -237,6 +233,12 @@ class StateStore(private val context: Context) {
+ 
+     fun hasSavedConfig(): Boolean = prefs.contains("config")
+ 
++    /**
++     * v1.9.101: the raw config JSON, read once by PinVault's migration so the
++     * retired cleartext `passcodePin` key never has to return to LockConfig.
++     */
++    internal fun rawConfigJson(): String? = prefs.getString("config", null)
++
+     fun load(): LockConfig {
+         val cfg = LockConfig()
+         val raw = prefs.getString("config", null) ?: return cfg
+@@ -287,7 +289,9 @@ class StateStore(private val context: Context) {
+             java.io.File(context.filesDir, "wallpaper_video.mp4").delete()
+             java.io.File(context.filesDir, "wallpaper_video.jpg").delete()
+             cfg.passcodeEnabled = j.optBoolean("passcodeEnabled", cfg.passcodeEnabled)
+-            cfg.passcodePin = j.optString("passcodePin", cfg.passcodePin)
++            // v1.9.101: the code is no longer part of the config JSON. It lives as a
++            // salted digest in PinVault ("oclock_lock"); any 1.9.100 cleartext value
++            // is migrated once by PinVault.migrateLegacyIfNeeded() and never parsed here.
+             cfg.clamp()
+             if (j.optString("wall") == "video") save(cfg)
+             cfg
+@@ -336,7 +340,6 @@ class StateStore(private val context: Context) {
+             put("notifications", cfg.notifications)
+             put("dnd", cfg.dnd)
+             put("passcodeEnabled", cfg.passcodeEnabled)
+-            put("passcodePin", cfg.passcodePin)
+         }
+         prefs.edit().putString("config", j.toString()).apply()
+     }
+diff --git a/android/app/src/main/java/com/oclock/liquidglass/MainActivity.kt b/android/app/src/main/java/com/oclock/liquidglass/MainActivity.kt
+index 664dd55..566fac2 100644
+--- a/android/app/src/main/java/com/oclock/liquidglass/MainActivity.kt
++++ b/android/app/src/main/java/com/oclock/liquidglass/MainActivity.kt
+@@ -100,6 +100,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity(), EditorSheetView.E
+     private val wallpaperSyncExecutor = Executors.newSingleThreadExecutor()
+ 
+     private lateinit var store: StateStore
++    private lateinit var pinVault: PinVault
+     private lateinit var homeController: LauncherController
+     private lateinit var homeView: LauncherHomeView
+     private lateinit var cfg: LockConfig
+@@ -505,6 +506,10 @@ class MainActivity : androidx.fragment.app.FragmentActivity(), EditorSheetView.E
+         pendingWallpaperPreset = savedInstanceState?.getString("pending_wallpaper_preset")
+         store = StateStore(this)
+         cfg = OverlayRuntimeState.lockConfig(store)
++        pinVault = PinVault(this)
++        // v1.9.101: move any 1.9.100 cleartext code into the salted digest, then
++        // rewrite the config so the retired key disappears from disk. Idempotent.
++        if (pinVault.migrateLegacyIfNeeded(store.rawConfigJson())) store.save(cfg)
+         controlCenterConfig = OverlayRuntimeState.controlCenterConfig(store)
+ 
+         perf = PerfMonitor.shared(this)
+@@ -1098,7 +1103,9 @@ class MainActivity : androidx.fragment.app.FragmentActivity(), EditorSheetView.E
+             backdrop = backdrop,
+             perf = perf,
+             getRootShell = { phoneShell },
+-            getExpectedPin = { cfg.passcodePin },
++            verifyPin = { code -> pinVault.verify(code) },
++            pinLength = { pinVault.pinLength() },
++            hasPin = { pinVault.hasPin() },
+             onWrongEntry = { onWrongPasscode() },
+             onUnlocked = {
+                 // Sequence the close with the reveal: home starts becoming visible
+@@ -1120,11 +1127,13 @@ class MainActivity : androidx.fragment.app.FragmentActivity(), EditorSheetView.E
+                 }, 620L)
+             },
+             onNewPinSaved = { newPin ->
+-                cfg.passcodePin = newPin
+-                cfg.passcodeEnabled = true
+-                store.save(cfg)
+-                if (editorSheet.isOpen) editorSheet.syncFromConfig()
+-                showToast("تم تحديث رمز PIN ✓")
++                // The KDF runs off the UI thread so saving cannot stall the close animation.
++                pinVault.setPinAsync(newPin) {
++                    cfg.passcodeEnabled = true
++                    store.save(cfg)
++                    if (editorSheet.isOpen) editorSheet.syncFromConfig()
++                    showToast("تم تحديث رمز PIN ✓")
++                }
+             },
+             onProgressChanged = { p ->
+                 passcodeProgress = p
+@@ -4500,7 +4509,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity(), EditorSheetView.E
+     override fun onChooseDefaultHome() { homeController.requestDefaultHome() }
+ 
+     private fun requireUnlockedForSecurityChange(): Boolean {
+-        if (isUnlocked || cfg.passcodePin == "000000" || !cfg.passcodeEnabled) return true
++        if (isUnlocked || !pinVault.hasPin() || !cfg.passcodeEnabled) return true
+         showToast("افتح القفل أولًا لتغيير رمز الدخول")
+         editorSheet.close(afterClose = { passcodeOverlay.openAnimated() })
+         return false
+@@ -4523,7 +4532,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity(), EditorSheetView.E
+         haptic("pop")
+         editorSheet.close(afterClose = {
+             if (!isDestroyed && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+-                passcodeOverlay.openForSetup(cfg.passcodePin.length)
++                passcodeOverlay.openForSetup(pinVault.pinLength())
+             }
+         })
+     }
+diff --git a/android/app/src/main/java/com/oclock/liquidglass/PasscodeOverlayView.kt b/android/app/src/main/java/com/oclock/liquidglass/PasscodeOverlayView.kt
+index 796325c..86ce560 100644
+--- a/android/app/src/main/java/com/oclock/liquidglass/PasscodeOverlayView.kt
++++ b/android/app/src/main/java/com/oclock/liquidglass/PasscodeOverlayView.kt
+@@ -31,19 +31,35 @@ import kotlin.math.min
+ import kotlin.math.roundToInt
+ import kotlin.math.sin
+ 
++/**
++ * v1.9.101: one shared worker for the PBKDF2 check. The code is verified against a
++ * salted digest now, and that must never run on the UI thread.
++ */
++private val PIN_VERIFY_WORKER: java.util.concurrent.Executor =
++    java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
++        Thread(runnable, "oclock-pin-verify").apply { isDaemon = true }
++    }
++
+ class PasscodeOverlayView(
+     context: Context,
+     private val backdrop: LiquidGlassShaders.BackdropState,
+     private val perf: PerfMonitor,
+     private val getRootShell: () -> View?,
+-    private val getExpectedPin: () -> String,
++    /** Blocking check. This view never runs it on the main thread. */
++    private val verifyPin: (String) -> Boolean,
++    /** 4 or 6. The code itself is never handed to the view any more. */
++    private val pinLength: () -> Int,
++    /** false => no code has been chosen yet (shows the "set a code" hint). */
++    private val hasPin: () -> Boolean,
+     private val onUnlocked: () -> Unit,
+     private val onNewPinSaved: (String) -> Unit,
+     private val onProgressChanged: (Float) -> Unit,
+     private val onClosed: () -> Unit,
+     private val onHaptic: (String) -> Unit,
+     /** v1.9.100: fired on every wrong password so the host can run the 4-attempt budget. */
+-    private val onWrongEntry: () -> Unit = {}
++    private val onWrongEntry: () -> Unit = {},
++    /** Where the expensive check runs; unit tests inject an inline runner. */
++    private val runVerification: (() -> Unit) -> Unit = { task -> PIN_VERIFY_WORKER.execute(task) }
+ ) : FrameLayout(context) {
+ 
+     enum class Mode { UNLOCK, SETUP_NEW, SETUP_CONFIRM }
+@@ -86,6 +102,7 @@ class PasscodeOverlayView(
+ 
+     private var anim: ValueAnimator? = null
+     private var verifyRunnable: Runnable? = null
++    private var verifyGen = 0
+     private var elasticCascade = false
+     private var safeTopPx = 0
+     private var safeBottomPx = 0
+@@ -377,6 +394,9 @@ class PasscodeOverlayView(
+     }
+ 
+     private fun cancelPendingVerification() {
++        // Invalidate any check that is already running off-thread: its result must
++        // not unlock (or shake) a session that has been reset in the meantime.
++        verifyGen++
+         verifyRunnable?.let { removeCallbacks(it) }
+         verifyRunnable = null
+         dotsView.cancelAnimations()
+@@ -419,15 +439,14 @@ class PasscodeOverlayView(
+     fun prepareUnlockSession() {
+         cancelPendingVerification()
+         mode = Mode.UNLOCK
+-        val pin = getExpectedPin()
+-        targetLen = if (pin.length == 4) 4 else 6
++        targetLen = if (pinLength() == 4) 4 else 6
+         entered.clear()
+         contentCol.alpha = 1f
+         contentCol.scaleX = 1f
+         contentCol.scaleY = 1f
+         lenSwitchRow.visibility = GONE
+         titleLabel.text = "أدخل رمز الدخول"
+-        hintLabel.visibility = if (pin == "000000") VISIBLE else GONE
++        hintLabel.visibility = if (!hasPin()) VISIBLE else GONE
+         dotsView.configure(targetLen, 0, animateLast = false)
+         updateDeleteVisibility(immediate = true)
+         for (btn in keypadButtons) btn.resetToRest()
+@@ -699,16 +718,39 @@ class PasscodeOverlayView(
+         anim?.start()
+     }
+ 
+-    private fun handleCompleteEntry(code: String) {
+-        when (mode) {
+-            Mode.UNLOCK -> {
+-                if (code == getExpectedPin()) {
++    /**
++     * v1.9.101: the code is checked against a salted PBKDF2 digest instead of being
++     * compared with a plain string, and the KDF runs off the UI thread. The session
++     * generation is captured first so a late result cannot act on a reset overlay.
++     */
++    private fun startVerification(code: String) {
++        val gen = ++verifyGen
++        isVerifying = true
++        runVerification {
++            val verified = try {
++                verifyPin(code)
++            } catch (_: Throwable) {
++                false
++            }
++            post {
++                if (gen != verifyGen) return@post
++                isVerifying = false
++                if (isClosing || visibility != VISIBLE) return@post
++                if (verified) {
+                     finishVerifiedUnlock()
+                 } else {
+                     onWrongEntry()
+                     triggerWrongCodeShake()
+                 }
+             }
++        }
++    }
++
++    private fun handleCompleteEntry(code: String) {
++        when (mode) {
++            Mode.UNLOCK -> {
++                startVerification(code)
++            }
+             Mode.SETUP_NEW -> {
+                 if (setupSession.submit(code) != PinSetupSession.Outcome.CONFIRM) {
+                     titleLabel.text = "اختر رمزًا جديدًا غير 000000"
+diff --git a/android/app/src/main/java/com/oclock/liquidglass/PinVault.kt b/android/app/src/main/java/com/oclock/liquidglass/PinVault.kt
+new file mode 100644
+index 0000000..45b5f91
+--- /dev/null
++++ b/android/app/src/main/java/com/oclock/liquidglass/PinVault.kt
+@@ -0,0 +1,258 @@
++package com.oclock.liquidglass
++
++import android.content.Context
++import android.content.SharedPreferences
++import android.os.Handler
++import android.os.Looper
++import java.security.MessageDigest
++import java.security.SecureRandom
++import java.util.concurrent.Executor
++import java.util.concurrent.Executors
++import javax.crypto.SecretKeyFactory
++import javax.crypto.spec.PBEKeySpec
++
++/**
++ * v1.9.101 — passcode storage without cleartext.
++ *
++ * Up to 1.9.100 the PIN lived inside the LockConfig JSON
++ * (`SharedPreferences("lock_glass_native_v1")`) as the plain string `passcodePin`.
++ * This class retires that field: the code is now only ever kept as a salted
++ * PBKDF2-HMAC-SHA256 digest inside the separate `oclock_lock` file, next to the
++ * attempt budget that [MainActivity] already owns.
++ *
++ * Honest scope: a 4- or 6-digit code has 10^4 / 10^6 possible values, so a salted
++ * digest does not make an offline attack against a stolen prefs file infeasible.
++ * What it removes is the cleartext at rest; what it costs an attacker is one full
++ * KDF run per guess. The real anti-guessing guard stays [PasscodeAttemptPolicy]
++ * (4 wrong entries -> 30 s cooldown), which is untouched here.
++ *
++ * Threading: [setPin] and [verify] are intentionally expensive (~150k iterations).
++ * The lock screen runs [verify] on a worker thread; [setPinAsync] does the same for
++ * writes so saving a code cannot stall the closing animation.
++ */
++internal class PinVault(context: Context) {
++
++    private val prefs: SharedPreferences =
++        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++    private val main = Handler(Looper.getMainLooper())
++
++    /** True when a usable digest is on disk, i.e. the user has chosen a code. */
++    fun hasPin(): Boolean = readDigest() != null
++
++    /** 4 or 6 — the only two lengths this launcher accepts. */
++    fun pinLength(): Int = PinVaultCrypto.normaliseLength(prefs.getInt(KEY_LENGTH, DEFAULT_LENGTH))
++
++    /** Blocking check. Never call this on the main thread. */
++    fun verify(pin: String): Boolean {
++        val stored = readDigest() ?: return false
++        if (pin.length != stored.pinLength) return false
++        val candidate = PinVaultCrypto.derive(
++            pin = pin,
++            saltHex = stored.saltHex,
++            iterations = stored.iterations,
++            hashBytes = stored.hashHex.length / 2
++        )
++        return PinVaultCrypto.sameDigest(candidate, stored.hashHex)
++    }
++
++    fun verifyAsync(pin: String, onResult: (Boolean) -> Unit) {
++        WORKER.execute {
++            val ok = try {
++                verify(pin)
++            } catch (_: Throwable) {
++                false
++            }
++            main.post { onResult(ok) }
++        }
++    }
++
++    /** Blocking write — call [setPinAsync] when you are on the UI thread. */
++    fun setPin(pin: String) {
++        val saltHex = PinVaultCrypto.newSaltHex()
++        val iterations = PinVaultCrypto.DEFAULT_ITERATIONS
++        val hashHex = PinVaultCrypto.derive(pin, saltHex, iterations, PinVaultCrypto.HASH_BYTES)
++        prefs.edit()
++            .putInt(KEY_SCHEMA, SCHEMA_VERSION)
++            .putString(KEY_SALT, saltHex)
++            .putString(KEY_HASH, hashHex)
++            .putInt(KEY_ITERATIONS, iterations)
++            .putInt(KEY_LENGTH, PinVaultCrypto.normaliseLength(pin.length))
++            .apply()
++    }
++
++    fun setPinAsync(pin: String, onDone: () -> Unit) {
++        WORKER.execute {
++            try {
++                setPin(pin)
++            } catch (_: Throwable) {
++                // Keep the previous code rather than leaving the vault half-written.
++            }
++            main.post { onDone() }
++        }
++    }
++
++    fun clearPin() {
++        prefs.edit()
++            .remove(KEY_SALT)
++            .remove(KEY_HASH)
++            .remove(KEY_ITERATIONS)
++            .remove(KEY_LENGTH)
++            .putInt(KEY_SCHEMA, SCHEMA_VERSION)
++            .apply()
++    }
++
++    /**
++     * One-shot migration away from the 1.9.100 cleartext field.
++     *
++     * @param rawConfigJson the stored LockConfig JSON, read verbatim so the retired
++     *   key never has to come back into [LockConfig].
++     * @return true when the caller must persist the config again — that rewrite is
++     *   what finally erases the cleartext key from disk.
++     */
++    fun migrateLegacyIfNeeded(rawConfigJson: String?): Boolean {
++        if (prefs.getInt(KEY_SCHEMA, 0) >= SCHEMA_VERSION) return false
++        val legacy = PinMigration.legacyPinToMigrate(PinMigration.extractLegacyPin(rawConfigJson))
++        if (legacy != null) {
++            setPin(legacy)
++        } else {
++            prefs.edit().putInt(KEY_SCHEMA, SCHEMA_VERSION).apply()
++        }
++        return true
++    }
++
++    private fun readDigest(): StoredDigest? {
++        val salt = prefs.getString(KEY_SALT, null) ?: return null
++        val hash = prefs.getString(KEY_HASH, null) ?: return null
++        if (!PinVaultCrypto.isHex(salt) || !PinVaultCrypto.isHex(hash)) return null
++        if (salt.length < PinVaultCrypto.SALT_BYTES * 2) return null
++        if (hash.length < PinVaultCrypto.MIN_HASH_HEX) return null
++        val iterations = prefs.getInt(KEY_ITERATIONS, PinVaultCrypto.DEFAULT_ITERATIONS)
++        if (iterations < PinVaultCrypto.MIN_ITERATIONS || iterations > PinVaultCrypto.MAX_ITERATIONS) {
++            return null
++        }
++        return StoredDigest(salt, hash, iterations, pinLength())
++    }
++
++    private data class StoredDigest(
++        val saltHex: String,
++        val hashHex: String,
++        val iterations: Int,
++        val pinLength: Int
++    )
++
++    companion object {
++        const val PREFS_NAME = "oclock_lock"
++        const val SCHEMA_VERSION = 2
++
++        private const val KEY_SCHEMA = "pin_ver"
++        private const val KEY_SALT = "pin_salt"
++        private const val KEY_HASH = "pin_hash"
++        private const val KEY_ITERATIONS = "pin_iter"
++        private const val KEY_LENGTH = "pin_len"
++        private const val DEFAULT_LENGTH = 6
++
++        private val WORKER: Executor = Executors.newSingleThreadExecutor { runnable ->
++            Thread(runnable, "oclock-pin").apply { isDaemon = true }
++        }
++    }
++}
++
++/**
++ * Pure crypto/encoding helpers: no Android types, so they are unit-tested on the
++ * JVM exactly like [PasscodeAttemptPolicy] and [PinSetupSession] are.
++ */
++internal object PinVaultCrypto {
++    /**
++     * 150k iterations ~= 100–250 ms on a low-end ARM core and ~40–80 ms on the
++     * JVM. The value is stored per digest (`pin_iter`), so it can be raised later
++     * without invalidating existing codes. Decision rule agreed for this fix:
++     * if unlocking takes longer than 400 ms on the weak test device, drop to 100k.
++     */
++    const val DEFAULT_ITERATIONS = 150_000
++    const val SALT_BYTES = 16
++    const val HASH_BYTES = 32
++    const val MIN_HASH_HEX = 64
++    const val MIN_ITERATIONS = 1_000
++    const val MAX_ITERATIONS = 4_000_000
++
++    private const val ALGORITHM = "PBKDF2WithHmacSHA256"
++    private val HEX_DIGITS = "0123456789abcdef".toCharArray()
++
++    fun normaliseLength(length: Int): Int = if (length == 4) 4 else 6
++
++    fun isValidPin(pin: String?): Boolean =
++        pin != null && (pin.length == 4 || pin.length == 6) && pin.all { it in '0'..'9' }
++
++    fun newSaltHex(): String {
++        val bytes = ByteArray(SALT_BYTES)
++        SecureRandom().nextBytes(bytes)
++        return toHex(bytes)
++    }
++
++    /**
++     * PBKDF2-HMAC-SHA256. The code is digits only, so the char[]/UTF-8 ambiguity
++     * of PBEKeySpec cannot bite here.
++     */
++    fun derive(pin: String, saltHex: String, iterations: Int, hashBytes: Int): String {
++        val spec = PBEKeySpec(pin.toCharArray(), fromHex(saltHex), iterations, hashBytes * 8)
++        try {
++            return toHex(SecretKeyFactory.getInstance(ALGORITHM).generateSecret(spec).encoded)
++        } finally {
++            spec.clearPassword()
++        }
++    }
++
++    /** Constant-time comparison of two hex digests. */
++    fun sameDigest(a: String, b: String): Boolean {
++        if (a.length != b.length) return false
++        return MessageDigest.isEqual(fromHex(a), fromHex(b))
++    }
++
++    fun isHex(value: String): Boolean =
++        value.isNotEmpty() && value.length % 2 == 0 && value.all { it in '0'..'9' || it in 'a'..'f' }
++
++    fun toHex(bytes: ByteArray): String {
++        val out = StringBuilder(bytes.size * 2)
++        for (byte in bytes) {
++            val value = byte.toInt() and 0xFF
++            out.append(HEX_DIGITS[value ushr 4]).append(HEX_DIGITS[value and 0x0F])
++        }
++        return out.toString()
++    }
++
++    fun fromHex(value: String): ByteArray {
++        val out = ByteArray(value.length / 2)
++        for (i in out.indices) {
++            val high = Character.digit(value[i * 2], 16)
++            val low = Character.digit(value[i * 2 + 1], 16)
++            require(high >= 0 && low >= 0) { "not a hex string" }
++            out[i] = ((high shl 4) or low).toByte()
++        }
++        return out
++    }
++}
++
++/** Pure migration decision: what (if anything) to carry over from 1.9.100. */
++internal object PinMigration {
++    /** The retired default that only ever meant "no code chosen yet". */
++    const val LEGACY_DEFAULT_PIN = "000000"
++
++    fun legacyPinToMigrate(legacyPin: String?): String? {
++        if (legacyPin == null) return null
++        if (!PinVaultCrypto.isValidPin(legacyPin)) return null
++        if (legacyPin == LEGACY_DEFAULT_PIN) return null
++        return legacyPin
++    }
++
++    /** Reads the retired key out of the stored config JSON; tolerant of junk. */
++    fun extractLegacyPin(rawConfigJson: String?): String? {
++        if (rawConfigJson.isNullOrEmpty()) return null
++        return try {
++            org.json.JSONObject(rawConfigJson)
++                .optString("passcodePin", "")
++                .takeIf { it.isNotEmpty() }
++        } catch (_: Throwable) {
++            null
++        }
++    }
++}
+diff --git a/android/app/src/test/java/com/oclock/liquidglass/PasscodeHashTest.kt b/android/app/src/test/java/com/oclock/liquidglass/PasscodeHashTest.kt
+new file mode 100644
+index 0000000..ad2d4a0
+--- /dev/null
++++ b/android/app/src/test/java/com/oclock/liquidglass/PasscodeHashTest.kt
+@@ -0,0 +1,115 @@
++package com.oclock.liquidglass
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * v1.9.101 — the PIN is stored as a salted PBKDF2-HMAC-SHA256 digest instead of the
++ * cleartext `passcodePin` string that 1.9.100 kept in the config JSON.
++ *
++ * These are the pure parts, so they run on the JVM with no Android/Robolectric:
++ * the same split the project already uses for PasscodeAttemptPolicy and PinSetupSession.
++ */
++class PasscodeHashTest {
++
++    private val salt = PinVaultCrypto.toHex(ByteArray(PinVaultCrypto.SALT_BYTES) { (it + 1).toByte() })
++
++    @Test
++    fun hexRoundTripIsLossless() {
++        val bytes = byteArrayOf(0x00, 0x0f, 0x10, 0x7f, -1, -128)
++        assertEquals("000f107fff80", PinVaultCrypto.toHex(bytes))
++        assertTrue(PinVaultCrypto.fromHex("000f107fff80").contentEquals(bytes))
++    }
++
++    @Test
++    fun isHexRejectsOddAndNonHex() {
++        assertTrue(PinVaultCrypto.isHex("00ff"))
++        assertFalse(PinVaultCrypto.isHex(""))
++        assertFalse(PinVaultCrypto.isHex("0f0"))
++        assertFalse(PinVaultCrypto.isHex("0g"))
++        assertFalse(PinVaultCrypto.isHex("ABCD"))
++    }
++
++    @Test
++    fun deriveIsDeterministicForTheSameSaltAndIterations() {
++        val a = PinVaultCrypto.derive("1234", salt, 1_000, PinVaultCrypto.HASH_BYTES)
++        val b = PinVaultCrypto.derive("1234", salt, 1_000, PinVaultCrypto.HASH_BYTES)
++        assertEquals(a, b)
++        assertEquals(PinVaultCrypto.HASH_BYTES * 2, a.length)
++        assertTrue(PinVaultCrypto.isHex(a))
++    }
++
++    @Test
++    fun aDifferentSaltOrPinOrIterationCountChangesTheDigest() {
++        val base = PinVaultCrypto.derive("1234", salt, 1_000, PinVaultCrypto.HASH_BYTES)
++        val otherSalt = PinVaultCrypto.toHex(ByteArray(PinVaultCrypto.SALT_BYTES) { (it + 9).toByte() })
++        assertNotEquals(base, PinVaultCrypto.derive("1234", otherSalt, 1_000, PinVaultCrypto.HASH_BYTES))
++        assertNotEquals(base, PinVaultCrypto.derive("4321", salt, 1_000, PinVaultCrypto.HASH_BYTES))
++        assertNotEquals(base, PinVaultCrypto.derive("1234", salt, 2_000, PinVaultCrypto.HASH_BYTES))
++    }
++
++    @Test
++    fun sameDigestAcceptsOnlyAnIdenticalDigest() {
++        val a = PinVaultCrypto.derive("7392", salt, 1_000, PinVaultCrypto.HASH_BYTES)
++        val b = PinVaultCrypto.derive("7392", salt, 1_000, PinVaultCrypto.HASH_BYTES)
++        val c = PinVaultCrypto.derive("7393", salt, 1_000, PinVaultCrypto.HASH_BYTES)
++        assertTrue(PinVaultCrypto.sameDigest(a, b))
++        assertFalse(PinVaultCrypto.sameDigest(a, c))
++        assertFalse(PinVaultCrypto.sameDigest(a, a.dropLast(1)))
++    }
++
++    @Test
++    fun saltsAreRandomAndFullLength() {
++        val first = PinVaultCrypto.newSaltHex()
++        val second = PinVaultCrypto.newSaltHex()
++        assertEquals(PinVaultCrypto.SALT_BYTES * 2, first.length)
++        assertTrue(PinVaultCrypto.isHex(first))
++        assertNotEquals(first, second)
++    }
++
++    @Test
++    fun onlyFourOrSixDigitsCountAsAValidPin() {
++        assertTrue(PinVaultCrypto.isValidPin("1234"))
++        assertTrue(PinVaultCrypto.isValidPin("192837"))
++        assertFalse(PinVaultCrypto.isValidPin(null))
++        assertFalse(PinVaultCrypto.isValidPin(""))
++        assertFalse(PinVaultCrypto.isValidPin("123"))
++        assertFalse(PinVaultCrypto.isValidPin("12345"))
++        assertFalse(PinVaultCrypto.isValidPin("1234567"))
++        assertFalse(PinVaultCrypto.isValidPin("12a4"))
++        assertFalse(PinVaultCrypto.isValidPin("12 4"))
++    }
++
++    @Test
++    fun normaliseLengthKeepsOnlyFourOrSix() {
++        assertEquals(4, PinVaultCrypto.normaliseLength(4))
++        assertEquals(6, PinVaultCrypto.normaliseLength(6))
++        assertEquals(6, PinVaultCrypto.normaliseLength(0))
++        assertEquals(6, PinVaultCrypto.normaliseLength(5))
++        assertEquals(6, PinVaultCrypto.normaliseLength(999))
++    }
++
++    @Test
++    fun legacyMigrationCarriesRealCodesAndDropsTheRetiredDefault() {
++        assertNull(PinMigration.legacyPinToMigrate(null))
++        assertNull(PinMigration.legacyPinToMigrate(""))
++        // 1.9.100 used "000000" to mean "no code chosen yet" — it must never become a code.
++        assertNull(PinMigration.legacyPinToMigrate(PinMigration.LEGACY_DEFAULT_PIN))
++        assertNull(PinMigration.legacyPinToMigrate("12345"))
++        assertNull(PinMigration.legacyPinToMigrate("12a4"))
++        assertEquals("1234", PinMigration.legacyPinToMigrate("1234"))
++        assertEquals("739281", PinMigration.legacyPinToMigrate("739281"))
++    }
++
++    @Test
++    fun theProductionIterationCountStillProducesAValidDigest() {
++        // Guards the algorithm name and the agreed 150k cost on the JVM.
++        val digest = PinVaultCrypto.derive("192837", salt, PinVaultCrypto.DEFAULT_ITERATIONS, PinVaultCrypto.HASH_BYTES)
++        assertEquals(PinVaultCrypto.HASH_BYTES * 2, digest.length)
++        assertTrue(PinVaultCrypto.sameDigest(digest, PinVaultCrypto.derive("192837", salt, PinVaultCrypto.DEFAULT_ITERATIONS, PinVaultCrypto.HASH_BYTES)))
++    }
++}
+diff --git a/android/app/src/test/java/com/oclock/liquidglass/PasscodeOverlaySetupTest.kt b/android/app/src/test/java/com/oclock/liquidglass/PasscodeOverlaySetupTest.kt
+index 438b055..0b804bc 100644
+--- a/android/app/src/test/java/com/oclock/liquidglass/PasscodeOverlaySetupTest.kt
++++ b/android/app/src/test/java/com/oclock/liquidglass/PasscodeOverlaySetupTest.kt
+@@ -25,9 +25,10 @@ class PasscodeOverlaySetupTest {
+         activity.setContentView(shell)
+         val saved = mutableListOf<String>()
+         val view = PasscodeOverlayView(activity, LiquidGlassShaders.BackdropState(), PerfMonitor(activity),
+-            getRootShell = { shell }, getExpectedPin = { "000000" },
++            getRootShell = { shell }, verifyPin = { false }, pinLength = { 6 }, hasPin = { false },
+             onUnlocked = { fail("Setup must never unlock") },
+-            onNewPinSaved = { saved.add(it) }, onProgressChanged = {}, onClosed = {}, onHaptic = {})
++            onNewPinSaved = { saved.add(it) }, onProgressChanged = {}, onClosed = {}, onHaptic = {},
++            runVerification = { task -> task() })
+         shell.addView(view, FrameLayout.LayoutParams(-1, -1))
+         try { test(view, saved) } finally { controller.pause().stop().destroy() }
+     }
+diff --git a/android/app/src/test/java/com/oclock/liquidglass/PinUnlockFlowTest.kt b/android/app/src/test/java/com/oclock/liquidglass/PinUnlockFlowTest.kt
+index 44f085a..aa83004 100644
+--- a/android/app/src/test/java/com/oclock/liquidglass/PinUnlockFlowTest.kt
++++ b/android/app/src/test/java/com/oclock/liquidglass/PinUnlockFlowTest.kt
+@@ -23,8 +23,10 @@ class PinUnlockFlowTest {
+         val perf = PerfMonitor(activity)
+         var unlocked = 0
+         val view = PasscodeOverlayView(activity, LiquidGlassShaders.BackdropState(), perf,
+-            getRootShell = { shell }, getExpectedPin = { "1234" }, onUnlocked = { unlocked++ },
+-            onNewPinSaved = { fail("Unlock must not save a PIN") }, onProgressChanged = {}, onClosed = {}, onHaptic = {})
++            getRootShell = { shell }, verifyPin = { it == "1234" }, pinLength = { 4 }, hasPin = { true },
++            onUnlocked = { unlocked++ },
++            onNewPinSaved = { fail("Unlock must not save a PIN") }, onProgressChanged = {}, onClosed = {},
++            onHaptic = {}, runVerification = { task -> task() })
+         try {
+             shell.addView(view, FrameLayout.LayoutParams(-1,-1)); view.openAnimated()
+             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2))
+@@ -43,8 +45,10 @@ class PinUnlockFlowTest {
+         val perf = PerfMonitor(activity)
+         var unlocked = 0
+         val view = PasscodeOverlayView(activity, LiquidGlassShaders.BackdropState(), perf,
+-            getRootShell = { shell }, getExpectedPin = { "1234" }, onUnlocked = { unlocked++ },
+-            onNewPinSaved = {}, onProgressChanged = {}, onClosed = {}, onHaptic = {})
++            getRootShell = { shell }, verifyPin = { it == "1234" }, pinLength = { 4 }, hasPin = { true },
++            onUnlocked = { unlocked++ },
++            onNewPinSaved = {}, onProgressChanged = {}, onClosed = {}, onHaptic = {},
++            runVerification = { task -> task() })
+         try {
+             shell.addView(view,FrameLayout.LayoutParams(-1,-1)); view.openAnimated()
+             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2))
