@@ -4,11 +4,14 @@
 - `OClock-Merge.apk` — SHA-256 `d0126137847d5e38e439019c4876af359079d349e35a06c532613f018792cfcf`
 - Signed with APK Signature Scheme v2 (RSA-2048, `CN=OClock Merge`, project key).
   Verified by independent checker (`merge-tools/verifyv2.py`): digest match + RSA valid.
-- Built from the original `OClock زجاج_1.9.100.apk` via apktool 2.4.1 decode → smali merge → rebuild → v2-sign.
-  **Not install-tested on a device/emulator** (none available in the build sandbox) — static verification only:
-  full smali assembly succeeded, signing verified structurally and cryptographically.
-- Note: `android:enableOnBackInvokedCallback` was removed from the decoded manifest (apktool 2.4.1 limitation).
-  Re-add it with a newer apktool if desired; it does not affect the merge features.
+- Built from the original `OClock زجاج_1.9.100.apk` via apktool 2.4.1 decode → smali merge → v2-sign.
+  **Install-verified on the user's device (2026-12-26)**: the plain apktool-rebuilt APK was rejected by the
+  device installer ("App not installed") even with no code changes, while the same original bytes re-signed
+  with the project key installed fine. Final packaging is therefore **surgical**: every entry of the original
+  APK is kept byte-for-byte except `classes3.dex` (which contains all merge code, verified by entry diff),
+  then v2-signed. Signing verified structurally and cryptographically (independent checkers agree).
+- Note: the decoded manifest work copy dropped `android:enableOnBackInvokedCallback` (apktool 2.4.1
+  limitation), but the shipped APK keeps the **original binary manifest** untouched, so the attribute is intact.
 
 ## What was merged (from Smart Launcher concepts, rebuilt from scratch in smali — no copied assets)
 1. **Backup & restore** (`MergeBackup`): export/import a ZIP (`prefs.json` + `manifest.json` + user files
